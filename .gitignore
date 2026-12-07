@@ -1,0 +1,15 @@
+# python
+__pycache__/
+*.pyc
+
+# built extension zips. the release zip goes on GitHub Releases, not in the repo
+*.zip
+
+# old backups and scratch stuff
+_old_src_backup/
+
+# editor junk
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
