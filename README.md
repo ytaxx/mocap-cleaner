@@ -61,5 +61,5 @@ Numbers come from my own runs, not a formal test suite.
 
 > **Disclaimer:** This is a personal project. I'm currently using it to optimize the animations for my
 upcoming game. It's provided as-is, with no guarantees, and is still being tested on real production da
-ta.
+ta. (that's the reason for v3.1.0)
 > 
