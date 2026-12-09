@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "mocap_cleaner"
-version = "3.1.0"
+version = "3.2.0"
 name = "Mocap Cleaner"
 tagline = "Despike, smooth and key-reduce mocap for game export"
 maintainer = "ytax"

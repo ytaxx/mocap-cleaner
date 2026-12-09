@@ -331,22 +331,35 @@ class Keys:
     # one curve's keys. idx points into the frame grid the curve was fitted
     # on. x, v, m are time, value, slope. val_pin and slope_pin are nan when
     # that thing is free, or hold the number they're nailed to
-    __slots__ = ("idx", "x", "v", "m", "val_pin", "slope_pin")
+    #
+    # auto is None for plain fitted keys. otherwise it says which keys get
+    # blender's auto clamped handles (m means nothing on those, blender works
+    # the tangent out from the neighbours). flat is whether the curve holds
+    # its end values (constant extrapolation), which flattens auto end keys
+    __slots__ = ("idx", "x", "v", "m", "val_pin", "slope_pin", "auto", "flat")
 
-    def __init__(self, idx, x, v, m, val_pin, slope_pin):
+    def __init__(self, idx, x, v, m, val_pin, slope_pin, auto=None, flat=True):
         self.idx, self.x, self.v, self.m = idx, x, v, m
         self.val_pin, self.slope_pin = val_pin, slope_pin
+        self.auto, self.flat = auto, flat
 
     def __len__(self):
         return len(self.idx)
 
     def eval(self, xs):
-        return evaluate(xs, self.x, self.v, self.m)
+        if self.auto is None or len(self.x) < 2 or not self.auto.any():
+            return evaluate(xs, self.x, self.v, self.m)
+        return AutoCurve(xs, self.x, self.auto, self.flat).eval(self.v, self.m)
+
+    def handles(self):
+        return blender_handles(self.x, self.v, self.m, self.auto, self.flat)
 
 
 def _segments(x, kx):
+    # (minimum/maximum, not np.clip. clip spends ~15us checking its
+    # arguments, and this runs a couple million times in the prune)
     seg = np.searchsorted(kx, x, side="right") - 1
-    return np.clip(seg, 0, len(kx) - 2)
+    return np.minimum(np.maximum(seg, 0), len(kx) - 2)
 
 
 def _basis(x, kx, seg):
@@ -366,7 +379,7 @@ def _basis(x, kx, seg):
 def evaluate(x, kx, kv, km):
     # what blender will draw for these keys, sampled at x. outside the keys it
     # holds the end value, same as blender's constant extrapolation
-    x = np.clip(np.asarray(x, dtype=float), kx[0], kx[-1])
+    x = np.minimum(np.maximum(np.asarray(x, dtype=float), kx[0]), kx[-1])
     if len(kx) == 1:
         return np.full(len(x), kv[0])
     seg = _segments(x, kx)
@@ -390,8 +403,6 @@ def fit_keys(x, data, idx, val_pin=None, slope_pin=None, weights=None,
         val_pin = np.full(k, np.nan)
     if slope_pin is None:
         slope_pin = np.full(k, np.nan)
-    if slope_guess is None:
-        slope_guess = np.gradient(data, x) if len(x) > 1 else np.zeros(len(x))
     if k == 1:
         v = val_pin[0] if np.isfinite(val_pin[0]) else (
             np.average(data, weights=weights) if weights is not None and weights.sum() > 0
@@ -400,8 +411,16 @@ def fit_keys(x, data, idx, val_pin=None, slope_pin=None, weights=None,
 
     seg = _segments(x, kx)
     h, h00, h10, h01, h11 = _basis(x, kx, seg)
-    cols = np.stack([seg, k + seg, seg + 1, k + seg + 1], axis=1)
-    coef = np.stack([h00, h10 * h, h01, h11 * h], axis=1)
+    cols = np.empty((len(x), 4), dtype=seg.dtype)
+    cols[:, 0] = seg
+    cols[:, 1] = seg + k
+    cols[:, 2] = seg + 1
+    cols[:, 3] = seg + (k + 1)
+    coef = np.empty((len(x), 4))
+    coef[:, 0] = h00
+    coef[:, 1] = h10 * h
+    coef[:, 2] = h01
+    coef[:, 3] = h11 * h
     w = np.ones(len(x)) if weights is None else weights
 
     # bincount is way quicker than np.add.at for this
@@ -419,7 +438,14 @@ def fit_keys(x, data, idx, val_pin=None, slope_pin=None, weights=None,
     w_val = np.where(vfree, _NUDGE * scale, _PIN * scale)
     w_slope = np.where(sfree, _NUDGE * scale, _PIN * scale)
     t_val = np.where(vfree, data[idx], val_pin)
-    t_slope = np.where(sfree, slope_guess[idx], slope_pin)
+    if slope_guess is not None:
+        guess = slope_guess[idx]
+    else:
+        # same as np.gradient at the keys, without doing every frame
+        n = len(x)
+        ip, im = np.minimum(idx + 1, n - 1), np.maximum(idx - 1, 0)
+        guess = (data[ip] - data[im]) / np.maximum(x[ip] - x[im], 1e-12)
+    t_slope = np.where(sfree, guess, slope_pin)
 
     diag = np.arange(size)
     ata[diag, diag] += np.concatenate([w_val, w_slope])
@@ -523,18 +549,42 @@ def prune(x, y, tol, keys):
     return _make(x, idx, v, m, vp, sp)
 
 
-def reduce_keys(x, y, tolerance, keep_extremes=True, do_prune=True, max_rounds=80):
+def reduce_keys(x, y, tolerance, keep_extremes=True, do_prune=True, max_rounds=80,
+                allowed=None, both_pins=True):
+    # two ways to deal with a frame that won't come inside tolerance: pin the
+    # nearby key values to the data straight away, or only once adding keys
+    # stops helping. neither one always wins (early pins can snowball into
+    # twice the keys, late ones sometimes leave more for the prune to clean
+    # up), so we do both and keep the smaller one. it's cheap next to the rest
+    #
+    # both_pins=False is early pins only. the pose solver wants that: its deep
+    # prune gets further from the early result even when it starts bigger
+    a = _reduce_keys(x, y, tolerance, keep_extremes, do_prune, max_rounds, allowed, False)
+    if not both_pins:
+        return a
+    b = _reduce_keys(x, y, tolerance, keep_extremes, do_prune, max_rounds, allowed, True)
+    return min(a, b, key=lambda r: (r[1] > 1.0 + 1e-9, len(r[0]), r[1]))
+
+
+def _reduce_keys(x, y, tolerance, keep_extremes, do_prune, max_rounds, allowed, late_pins):
     # returns (keys, worst). worst is the biggest error as a fraction of the
     # tolerance, so <= 1 means we made it
     #
     # tolerance can be one number or one per frame. per frame is how the pose
     # solver tells a curve "be careful here, the foot's planted" or "do what
     # you like, nobody can see this"
+    #
+    # allowed (bool per frame) limits which frames can get a key at all. the
+    # timeline layout uses it so every curve keys on the same handful of
+    # frames. the ends are always allowed
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
     n = len(x)
     tol = np.broadcast_to(np.asarray(tolerance, dtype=float), (n,))
     tol = np.maximum(tol, 1e-9)
+    if allowed is not None:
+        allowed = np.array(allowed, dtype=bool)
+        allowed[0] = allowed[-1] = True
 
     # flat-ish channel, one key is enough
     lo, hi = float(y.min()), float(y.max())
@@ -549,6 +599,8 @@ def reduce_keys(x, y, tolerance, keep_extremes=True, do_prune=True, max_rounds=8
     flat = set()
     if keep_extremes:
         peaks = find_extremes(y, 2.0 * float(np.median(tol)))
+        if allowed is not None:
+            peaks = [p for p in peaks if allowed[p]]
         keys.update(peaks)
         flat.update(peaks)
 
@@ -565,27 +617,38 @@ def reduce_keys(x, y, tolerance, keep_extremes=True, do_prune=True, max_rounds=8
             break
 
         changed = False
+        stuck = []
         for j in range(len(kidx) - 1):
             a, b = kidx[j], kidx[j + 1]
-            if b - a > 1:
-                inner = over[a + 1:b]
+            inner = over[a + 1:b]
+            if inner.size and allowed is not None and inner.max() > 1.0:
+                # only some frames can take a key. use the one closest to
+                # where it's worst. if there's none in this gap, all we can
+                # do is pin the two ends like below
+                ok = np.nonzero(allowed[a + 1:b])[0]
+                if ok.size:
+                    w = int(inner.argmax())
+                    keys.add(a + 1 + int(ok[np.abs(ok - w).argmin()]))
+                    changed = True
+                    continue
+            elif inner.size:
                 i = int(inner.argmax())
                 if inner[i] > 1.0:
                     keys.add(a + 1 + i)
                     changed = True
-            elif over[a] > 1.0 or over[b] > 1.0:
-                # neighbours with nothing in between. the only thing left to
-                # try is stopping their values from drifting
-                for kk in (a, b):
-                    if kk not in pinned:
-                        pinned.add(kk)
-                        changed = True
+                continue
+            if over[a:b + 1].max() > 1.0:
+                stuck.extend((int(a), int(b)))
 
-        # a key sitting on a bad frame: pin it to the data
-        for kk in kidx[over[kidx] > 1.0]:
-            if kk not in pinned:
-                pinned.add(int(kk))
-                changed = True
+        # nowhere left to add a key (neighbours with nothing in between, or
+        # nothing we're allowed to use), or a key sitting on a bad frame. the
+        # only thing left is stopping those values from drifting: pin them to
+        # the data. with late_pins only once adding keys stops helping
+        if not changed or not late_pins:
+            for kk in stuck + kidx[over[kidx] > 1.0].tolist():
+                if kk not in pinned:
+                    pinned.add(int(kk))
+                    changed = True
         # a flat tangent that's making things worse, drop the flat
         if not changed and flat:
             flat.clear()
@@ -593,7 +656,15 @@ def reduce_keys(x, y, tolerance, keep_extremes=True, do_prune=True, max_rounds=8
         if not changed:
             break
 
-    if result is None:
+    if result is None and allowed is not None:
+        # boxed in by the allowed frames. key all of them and hand back the
+        # best we can do, worst tells the caller how far off it is
+        allk = np.nonzero(allowed)[0]
+        vp = np.full(len(allk), np.nan)
+        vp[0], vp[-1] = y[0], y[-1]
+        kv, km = fit_keys(x, y, allk, vp, None, slope_guess=slope_guess)
+        result = _make(x, allk, kv, km, vp, np.full(len(allk), np.nan))
+    elif result is None:
         # shouldn't really happen, but if it does we just key every frame. no
         # savings, but at least we never hand back something wrong
         allk = np.arange(n)
@@ -625,9 +696,18 @@ def _fit_shared(x, Y, idx, VP, SP, guesses):
     return V, M
 
 
-def reduce_shared(x, Y, TOL, do_prune=True, max_rounds=200):
+def reduce_shared(x, Y, TOL, do_prune=True, max_rounds=200, both_pins=True):
     # Y is (curves, frames). TOL is the same shape or broadcasts to it. gives
-    # back (list of Keys that all share idx, worst ratio)
+    # back (list of Keys that all share idx, worst ratio). early and late
+    # pins both get a go, same as reduce_keys
+    a = _reduce_shared(x, Y, TOL, do_prune, max_rounds, False)
+    if not both_pins:
+        return a
+    b = _reduce_shared(x, Y, TOL, do_prune, max_rounds, True)
+    return min(a, b, key=lambda r: (r[1] > 1.0 + 1e-9, len(r[0][0]), r[1]))
+
+
+def _reduce_shared(x, Y, TOL, do_prune, max_rounds, late_pins):
     x = np.asarray(x, dtype=float)
     Y = np.atleast_2d(np.asarray(Y, dtype=float))
     m, n = Y.shape
@@ -659,6 +739,7 @@ def reduce_shared(x, Y, TOL, do_prune=True, max_rounds=200):
             break
 
         changed = False
+        stuck = []
         for q in range(len(kidx) - 1):
             a, b = kidx[q], kidx[q + 1]
             if b - a > 1:
@@ -668,17 +749,21 @@ def reduce_shared(x, Y, TOL, do_prune=True, max_rounds=200):
                     keys.add(a + 1 + i)
                     changed = True
             elif over[a] > 1.0 or over[b] > 1.0:
+                stuck.append((a, b))
+        if not changed or not late_pins:
+            # same as reduce_keys
+            for a, b in stuck:
                 for j in range(m):
                     if each[j, a] > 1.0 or each[j, b] > 1.0:
                         for kk in (a, b):
                             if kk not in pinned[j]:
                                 pinned[j].add(kk)
                                 changed = True
-        for kk in kidx:
-            for j in range(m):
-                if each[j, kk] > 1.0 and kk not in pinned[j]:
-                    pinned[j].add(int(kk))
-                    changed = True
+            for kk in kidx:
+                for j in range(m):
+                    if each[j, kk] > 1.0 and kk not in pinned[j]:
+                        pinned[j].add(int(kk))
+                        changed = True
         if not changed:
             break
 
@@ -745,3 +830,386 @@ def prune_shared(x, Y, TOL, keys):
         if not removed:
             break
     return [_make(x, idx, V[c], Mm[c], VP[c], SPn[c]) for c in range(m)]
+
+
+# ---------------------------------------------------------------------------
+# blender's own auto handles
+# ---------------------------------------------------------------------------
+#
+# fitted keys are as accurate as a key can get, but the tangents are ours.
+# drag a key in the graph editor and its handles stay where we left them.
+# with auto clamped handles blender works the tangent out itself from the
+# keys next door, every time something moves. way nicer to edit by hand. the
+# catch is the tangent isn't free anymore, so the values have to make up for
+# it.
+#
+# this is a straight port of what blender does in calchandleNurb_intern and
+# BKE_fcurve_handles_recalc (curve.cc, fcurve.cc) for an f-curve with auto
+# smoothing off, plus its bezier evaluation. that way we fit to the curve
+# blender will actually draw, not a guess of it.
+#
+# with the key times fixed, the handle x's only depend on the times, and the
+# handle y's are linear in the key values. the only nonlinear bit is which
+# neighbour a clamped handle copies. so fitting is a few rounds of weighted
+# least squares, checking the clamping again each time
+
+_AUTO_LEN = 2.5614   # blender's magic handle length number
+
+
+def _handle_x(kx, auto):
+    # how far each handle sticks out sideways. only depends on the times.
+    # the end keys act like there's a mirrored key on the other side
+    gaps = np.diff(kx)
+    ga = np.concatenate([[gaps[0]], gaps])
+    gb = np.concatenate([gaps, [gaps[-1]]])
+    la = np.minimum(ga, 5.0 * gb)
+    lb = np.minimum(gb, 5.0 * la)
+    off_l = np.where(auto, la / _AUTO_LEN, ga / 3.0)
+    off_r = np.where(auto, lb / _AUTO_LEN, gb / 3.0)
+    return off_l, off_r, la, lb, ga, gb
+
+
+def _neighbours(v):
+    k = len(v)
+    return v[np.maximum(np.arange(k) - 1, 0)], v[np.minimum(np.arange(k) + 1, k - 1)]
+
+
+class AutoCurve:
+    # the curve blender draws for keys at times kx, with `auto` saying which
+    # keys are auto clamped (the rest are aligned at 1/3, like _write puts
+    # them), sampled at xs. solving x(t) = frame for every sample is the
+    # expensive bit and it only depends on the times, so it happens once here
+    def __init__(self, xs, kx, auto, flat=True):
+        kx = np.asarray(kx, dtype=float)
+        self.kx, self.flat = kx, flat
+        self.auto = np.asarray(auto, dtype=bool)
+        self.k = k = len(kx)
+        off_l, off_r, la, lb, ga, gb = _handle_x(kx, self.auto)
+        self.off_l, self.off_r = off_l, off_r
+        self._ga, self._gb = ga, gb
+        self._cl = la / (2.0 * _AUTO_LEN)
+        self._cr = lb / (2.0 * _AUTO_LEN)
+        self._inner = self.auto.copy()
+        self._inner[0] = self._inner[-1] = False
+        self._ends = self.auto & ~self._inner if flat else np.zeros(k, dtype=bool)
+        self._base = self._base_coef()
+        self._r = off_r / off_l
+
+        xs = np.minimum(np.maximum(np.asarray(xs, dtype=float), kx[0]), kx[-1])
+        seg = _segments(xs, kx)
+        x1, x4 = kx[seg], kx[seg + 1]
+        span = x4 - x1
+        # BKE_fcurve_correct_bezpart: a handle can't reach past the other key.
+        # never kicks in with handles this short, but it's cheap to match
+        r, l = off_r[seg], off_l[seg + 1]
+        f1 = np.where(r > span, span / np.maximum(r, 1e-30), 1.0)
+        f2 = np.where(l > span, span / np.maximum(l, 1e-30), 1.0)
+        x2, x3 = x1 + f1 * r, x4 - f2 * l
+        # x(t) is monotonic here (handles stay under half the gap), so a few
+        # newton steps from the straight line guess nail it
+        t = (xs - x1) / np.maximum(span, 1e-30)
+        for _ in range(12):
+            u = 1.0 - t
+            X = u * u * u * x1 + 3.0 * u * u * t * x2 + 3.0 * u * t * t * x3 + t * t * t * x4
+            dX = 3.0 * u * u * (x2 - x1) + 6.0 * u * t * (x3 - x2) + 3.0 * t * t * (x4 - x3)
+            step = (X - xs) / np.maximum(dX, 1e-12)
+            t = np.minimum(np.maximum(t - step, 0.0), 1.0)
+            if np.abs(step).max() < 1e-9:
+                break
+        u = 1.0 - t
+        b0, b1, b2, b3 = u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t
+        # the shrink in correct_bezpart pulls the handle point towards its key
+        # in y too, so it folds into the weights
+        self.w = np.stack([b0 + b1 * (1.0 - f1), b1 * f1, b2 * f2, b3 + b2 * (1.0 - f2)], axis=1)
+        self.seg = seg
+
+    def _base_coef(self):
+        # the mixes before any clamping. only depend on the times
+        k, ga, gb, cl, cr = self.k, self._ga, self._gb, self._cl, self._cr
+        auto = self.auto
+        L = np.zeros((k, 3))
+        R = np.zeros((k, 3))
+        # auto with nothing clamped: the tangent is the average of the two
+        # secants, handles a bit under 0.4 of the gap out
+        L[:, 0] = cl / ga
+        L[:, 1] = 1.0 - cl / ga + cl / gb
+        L[:, 2] = -cl / gb
+        R[:, 0] = -cr / ga
+        R[:, 1] = 1.0 + cr / ga - cr / gb
+        R[:, 2] = cr / gb
+        # end keys: the mirrored neighbour makes both secants the same one
+        L[0] = (0.0, 1.0 + 2.0 * cl[0] / gb[0], -2.0 * cl[0] / gb[0])
+        R[0] = (0.0, 1.0 - 2.0 * cr[0] / gb[0], 2.0 * cr[0] / gb[0])
+        L[-1] = (2.0 * cl[-1] / ga[-1], 1.0 - 2.0 * cl[-1] / ga[-1], 0.0)
+        R[-1] = (-2.0 * cr[-1] / ga[-1], 1.0 + 2.0 * cr[-1] / ga[-1], 0.0)
+        L[~auto] = (0.0, 1.0, 0.0)
+        R[~auto] = (0.0, 1.0, 0.0)
+        Ls = np.where(auto, 0.0, -ga / 3.0)
+        Rs = np.where(auto, 0.0, gb / 3.0)
+        return L, R, Ls, Rs
+
+    def coef(self, v):
+        # handle y's as (prev value, value, next value) mixes, plus the slope
+        # for aligned keys. L, R are (k, 3), Ls, Rs are (k,). which mix you
+        # get depends on the values (that's the clamping), so this gets
+        # redone whenever they change. also hands back a little signature so
+        # the fitter can tell when the clamping stopped changing
+        k = self.k
+        L0, R0, Ls, Rs = self._base
+        L, R = L0.copy(), R0.copy()
+
+        # auto clamped. a key that's a peak or a dip (both neighbours on the
+        # same side) goes flat. otherwise a handle that pokes past the
+        # neighbour's value gets cut back to it, and the other handle gets
+        # lined back up with it
+        vp, vn = _neighbours(v)
+        hly = L[:, 0] * vp + L[:, 1] * v + L[:, 2] * vn
+        hry = R[:, 0] * vp + R[:, 1] * v + R[:, 2] * vn
+        d1, d2 = vp - v, vn - v
+        inner = self._inner
+        ext = inner & (((d1 <= 0.0) & (d2 <= 0.0)) | ((d1 >= 0.0) & (d2 >= 0.0)))
+        rising = d1 <= 0.0
+        lv = inner & ~ext & np.where(rising, vp > hly, vp < hly)
+        rv = inner & ~ext & np.where(rising, vn < hry, vn > hry)
+        flat = ext | self._ends
+        L[flat] = (0.0, 1.0, 0.0)
+        R[flat] = (0.0, 1.0, 0.0)
+        if lv.any() or rv.any():
+            r = self._r
+            only_r = rv & ~lv
+            L[lv] = (1.0, 0.0, 0.0)
+            R[lv] = np.stack([-r, 1.0 + r, np.zeros(k)], axis=1)[lv]
+            R[only_r] = (0.0, 0.0, 1.0)
+            L[only_r] = np.stack([np.zeros(k), 1.0 + 1.0 / r, -1.0 / r], axis=1)[only_r]
+        return L, R, Ls, Rs, (flat.tobytes(), lv.tobytes(), rv.tobytes())
+
+    def handles_y(self, v, m):
+        L, R, Ls, Rs, _ = self.coef(v)
+        vp, vn = _neighbours(v)
+        hly = L[:, 0] * vp + L[:, 1] * v + L[:, 2] * vn + Ls * m
+        hry = R[:, 0] * vp + R[:, 1] * v + R[:, 2] * vn + Rs * m
+        return hly, hry
+
+    def eval(self, v, m):
+        v = np.asarray(v, dtype=float)
+        m = np.asarray(m, dtype=float)
+        hly, hry = self.handles_y(v, m)
+        s, w = self.seg, self.w
+        return w[:, 0] * v[s] + w[:, 1] * hry[s] + w[:, 2] * hly[s + 1] + w[:, 3] * v[s + 1]
+
+    def design(self, v):
+        # every sample as a mix of the unknowns [v0..vk-1, m0..mk-1]. six
+        # columns per sample (two keys either side can reach it)
+        k = self.k
+        L, R, Ls, Rs, sig = self.coef(v)
+        s, w = self.seg, self.w
+        s1 = s + 1
+        cols = np.stack([np.maximum(s - 1, 0), s, s1, np.minimum(s + 2, k - 1), k + s, k + s1], axis=1)
+        coef = np.stack([
+            w[:, 1] * R[s, 0],
+            w[:, 0] + w[:, 1] * R[s, 1] + w[:, 2] * L[s1, 0],
+            w[:, 3] + w[:, 1] * R[s, 2] + w[:, 2] * L[s1, 1],
+            w[:, 2] * L[s1, 2],
+            w[:, 1] * Rs[s],
+            w[:, 2] * Ls[s1],
+        ], axis=1)
+        return cols, coef, sig
+
+
+def fit_auto(curve, data, v, m, free, weights=None, iters=8, free_m=None):
+    # weighted least squares for the key values marked free (and the slopes
+    # marked free_m, which only means something on aligned keys), so the
+    # curve blender draws lands on data. everything else stays put. it never
+    # hands back something worse than what it started with
+    k = curve.k
+    v = np.array(v, dtype=float)
+    m = np.array(m, dtype=float)
+    w = np.ones(len(data)) if weights is None else np.asarray(weights, dtype=float)
+    free = np.asarray(free, dtype=bool)
+    free_m = np.zeros(k, dtype=bool) if free_m is None else np.asarray(free_m, dtype=bool) & ~curve.auto
+
+    size = 2 * k
+    F = np.concatenate([free, free_m])
+    p = np.concatenate([v, m])
+
+    # within one clamping state the curve is exactly design @ p, so the
+    # design doubles as the evaluation (one pass over the handles per round)
+    cols, coef, sig = curve.design(v)
+
+    def cost(cl, cf, pp):
+        r = (cf * pp[cl]).sum(axis=1) - data
+        return float((w * r * r).sum())
+
+    best = (cost(cols, coef, p), p.copy())
+    if not F.any():
+        return v, m
+    for _ in range(iters):
+        spot = (cols[:, :, None] * size + cols[:, None, :]).ravel()
+        prod = (coef[:, :, None] * coef[:, None, :] * w[:, None, None]).ravel()
+        ata = np.bincount(spot, prod, minlength=size * size).reshape(size, size)
+        atb = np.bincount(cols.ravel(), (coef * (w * data)[:, None]).ravel(), minlength=size)
+        # only the free unknowns go into the solve, the rest move to the right
+        aff = ata[np.ix_(F, F)]
+        rhs = atb[F] - ata[np.ix_(F, ~F)] @ p[~F]
+        nudge = _NUDGE * max(float(np.abs(np.diag(aff)).max()), 1e-12)
+        aff[np.diag_indices_from(aff)] += nudge
+        rhs += nudge * p[F]
+        try:
+            sol = np.linalg.solve(aff, rhs)
+        except np.linalg.LinAlgError:
+            break
+        p = p.copy()
+        p[F] = sol
+        cols, coef, new_sig = curve.design(p[:k])
+        c = cost(cols, coef, p)
+        if c < best[0]:
+            best = (c, p.copy())
+        if new_sig == sig:
+            break   # clamping didn't change, so that was the exact answer
+        sig = new_sig
+    return best[1][:k], best[1][k:]
+
+
+def blender_handles(kx, kv, km, auto=None, flat=True):
+    # where blender puts the handles once fc.update() runs: (hlx, hly, hrx,
+    # hry). aligned keys sit at 1/3 of the gap with slope km
+    kx = np.asarray(kx, dtype=float)
+    kv = np.asarray(kv, dtype=float)
+    km = np.asarray(km, dtype=float)
+    if len(kx) < 2:
+        return kx - 1.0, kv - km, kx + 1.0, kv + km
+    auto = np.zeros(len(kx), dtype=bool) if auto is None else np.asarray(auto, dtype=bool)
+    curve = AutoCurve(kx[:1], kx, auto, flat)
+    hly, hry = curve.handles_y(kv, km)
+    return kx - curve.off_l, hly, kx + curve.off_r, hry
+
+
+def _auto_local(x, y, tol, idx, v, j, flat, pinned=()):
+    # what's left around key j if it goes: refit the two keys next to it and
+    # check every frame whose curve could change. with auto handles a key
+    # reaches two segments out (its neighbours' tangents use its value), so
+    # the window is three keys each side, with one more key past that just
+    # so the handles at the window's edge come out right
+    k = len(idx)
+    a = max(j - 4, 0)
+    b = min(j + 4, k - 1)
+    keep = [i for i in range(a, b + 1) if i != j]
+    sub = np.array([idx[i] for i in keep])
+    sv = np.array([v[i] for i in keep])
+    free = np.array([i in (j - 1, j + 1) and 0 < i < k - 1 and idx[i] not in pinned
+                     for i in keep])
+    lo = idx[max(j - 3, 0)]
+    hi = idx[min(j + 3, k - 1)]
+    xs = x[lo:hi + 1]
+    ys = y[lo:hi + 1]
+    curve = AutoCurve(xs, x[sub], np.ones(len(sub), dtype=bool), flat if (a == 0 or b == k - 1) else True)
+    if a > 0:
+        curve._ends[0] = False
+    if b < k - 1:
+        curve._ends[-1] = False
+    w = 1.0 / (tol[lo:hi + 1] ** 2)
+    nv, _ = fit_auto(curve, ys, sv, np.zeros(len(sub)), free, weights=w)
+    err = np.abs(curve.eval(nv, np.zeros(len(sub))) - ys) / tol[lo:hi + 1]
+    return float(err.max()), keep, nv
+
+
+def reduce_auto(x, y, tolerance, keep_extremes=True, allowed=None, flat=True,
+                max_rounds=200):
+    # reduce_keys, but for blender's auto clamped curve instead of fitted
+    # tangents. same greedy idea: start with the ends and the peaks, fit the
+    # values, put a key wherever it's still off, go again. then try pulling
+    # every key back out. needs more keys than the fitted version (no free
+    # tangents), but every one of them edits like a hand placed key.
+    # returns (keys, worst) like reduce_keys
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    n = len(x)
+    tol = np.maximum(np.broadcast_to(np.asarray(tolerance, dtype=float), (n,)), 1e-9)
+    lo, hi = float(y.min()), float(y.max())
+    if n < 3 or hi - lo <= 2.0 * float(tol.min()):
+        return reduce_keys(x, y, tol, keep_extremes, allowed=allowed)
+    if allowed is not None:
+        allowed = np.array(allowed, dtype=bool)
+        allowed[0] = allowed[-1] = True
+
+    keys = {0, n - 1}
+    if keep_extremes:
+        # peaks come out flat by themselves with auto clamped, as long as
+        # there's a key on them
+        peaks = find_extremes(y, 2.0 * float(np.median(tol)))
+        keys.update(p for p in peaks if allowed is None or allowed[p])
+    vals = {}
+    pinned = {0, n - 1}   # ends stay exact so loops still line up
+    w = 1.0 / (tol * tol)
+    for _ in range(max_rounds):
+        kidx = np.array(sorted(keys))
+        v0 = np.array([y[i] if i in pinned else vals.get(i, y[i]) for i in kidx])
+        curve = AutoCurve(x, x[kidx], np.ones(len(kidx), dtype=bool), flat)
+        free = np.array([i not in pinned for i in kidx.tolist()])
+        kv, _ = fit_auto(curve, y, v0, np.zeros(len(kidx)), free, weights=w)
+        vals = dict(zip(kidx.tolist(), kv.tolist()))
+        over = np.abs(curve.eval(kv, np.zeros(len(kidx))) - y) / tol
+        if over.max() <= 1.0:
+            break
+        added = False
+        stuck = []
+        for q in range(len(kidx) - 1):
+            a, b = int(kidx[q]), int(kidx[q + 1])
+            inner = over[a + 1:b]
+            if inner.size and inner.max() > 1.0:
+                wst = int(inner.argmax())
+                ok = None if allowed is None else np.nonzero(allowed[a + 1:b])[0]
+                if ok is None or ok.size:
+                    if ok is not None:
+                        wst = int(ok[np.abs(ok - wst).argmin()])
+                    keys.add(a + 1 + wst)
+                    added = True
+                    continue
+            if over[a:b + 1].max() > 1.0:
+                stuck.extend((a, b))
+        if not added:
+            # nowhere left to put a key. nail the values to the data
+            for kk in stuck + kidx[over[kidx] > 1.0].tolist():
+                if kk not in pinned:
+                    pinned.add(kk)
+                    added = True
+        if not added:
+            break
+
+    kidx = sorted(keys)
+    kv = [vals[i] for i in kidx]
+    # prune. a few passes, same as prune() does for fitted keys
+    for _ in range(3):
+        removed = False
+        j = 1
+        while j < len(kidx) - 1:
+            if len(kidx) <= 3:
+                break
+            if kidx[j] in pinned:
+                j += 1
+                continue
+            err, keep, nv = _auto_local(x, y, tol, kidx, kv, j, flat, pinned)
+            if err <= 1.0:
+                for slot, i in enumerate(keep):
+                    kv[i] = float(nv[slot])
+                del kidx[j], kv[j]
+                removed = True
+            else:
+                j += 1
+        if not removed:
+            break
+
+    kidx = np.array(kidx)
+    kv = np.array(kv)
+    k = len(kidx)
+    vp = np.array([y[i] if i in pinned else np.nan for i in kidx.tolist()])
+    out = Keys(kidx, x[kidx], kv, np.zeros(k), vp, np.full(k, np.nan),
+               auto=np.ones(k, dtype=bool), flat=flat)
+    worst = float((np.abs(out.eval(x) - y) / tol).max())
+    if worst > 1.0:
+        # couldn't get there with auto keys everywhere (two keys right next to
+        # each other and still off). the keys around the bad frames go back
+        # to fitted tangents
+        herm, hw = reduce_keys(x, y, tol, keep_extremes, allowed=allowed)
+        return herm, hw
+    return out, worst
