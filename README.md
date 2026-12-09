@@ -41,7 +41,7 @@ Works as a Blender 4.4+ extension. Tested on Blender 5.3.
 > [!IMPORTANT]
 > You need Blender 4.4 or newer. Don't unzip the file, Blender installs the zip directly.
 
-1. Download `mocap_cleaner-3.2.0.zip` from this repository. It's in the top folder.
+1. Download `mocap_cleaner-3.2.0.zip` from this repository. It's in the top folder, select the files inside it (src) and compress it into a zip. It's easier to download it from the Releases.
 2. Open Blender and go to **Edit > Preferences > Get Extensions**.
 3. Click the small down arrow at the top right of that page and choose **Install from Disk...**.
 4. Select `mocap_cleaner-3.2.0.zip` and confirm. Blender enables it straight away.
