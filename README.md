@@ -68,6 +68,11 @@ https://github.com/user-attachments/assets/97d9693c-3833-4e81-8274-d8fdea508d43
 https://github.com/user-attachments/assets/a7923e3b-babf-4db2-9205-22e2e080ea77
 
 [After video download](docs/videos/after.mp4)
+
+https://github.com/user-attachments/assets/66ef29eb-1ca4-408c-ba3c-94e7af9bfc1e
+
+[Comparing video download](docs/videos/comparing.mp4)
+
 > [!TIP]
 > If the videos don't play here, download them directly
 
