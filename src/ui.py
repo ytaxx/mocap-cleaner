@@ -26,7 +26,9 @@ def _draw(layout, context):
     else:
         box.label(text="Pick something with an action", icon="INFO")
 
-    layout.row().prop(props, "preset", expand=True)
+    # eight of them don't fit side by side in the sidebar, so it's a dropdown.
+    # hover an entry for what it does
+    layout.prop(props, "preset", text="Preset")
 
     col = layout.column(align=True)
     col.use_property_split = True
@@ -108,6 +110,16 @@ def _draw(layout, context):
         body.use_property_decorate = False
         body.prop(props, "make_copy")
         body.prop(props, "key_layout")
+        if props.key_layout == "POSE" and not (ob and ob.type == "ARMATURE" and props.check_pose):
+            why = "Check Pose is off" if props.check_pose is False else "not a rig"
+            note = body.box()
+            note.label(text=f"Per Pose: {why}, so Per Curve keys", icon="INFO")
+        if props.key_layout == "TIMELINE":
+            body.prop(props, "bone_rows")
+        body.prop(props, "handle_mode")
+        if props.key_layout == "POSE" and props.handle_mode == "AUTO":
+            note = body.box()
+            note.label(text="Per Pose: no Blender Auto, so Fitted handles", icon="INFO")
         body.prop(props, "remove_static")
         body.prop(props, "deep_prune")
         body.prop(props, "tol_other")

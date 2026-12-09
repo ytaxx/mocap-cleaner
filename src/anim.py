@@ -18,6 +18,7 @@ from . import contacts, core, fk, posesolve
 _INTERP_CONSTANT = 0
 _INTERP_BEZIER = 2
 _HANDLE_ALIGNED = 3
+_HANDLE_AUTO_CLAMPED = 4
 
 _BONE_PATH = re.compile(r'^pose\.bones\["((?:[^"\\]|\\.)*)"\]')
 
@@ -48,10 +49,12 @@ class Settings:
     max_angle: float = math.radians(1.5)  # radians
     protect_contacts: bool = True
     lock_contacts: bool = True
-    contact_tightness: float = 0.25
+    contact_tightness: float = 0.5
     target_keys: int = 0          # 0 = off. otherwise we search for the best quality that fits this many keys
     remove_static: bool = True
-    shared_keys: bool = False
+    layout: str = "CURVE"         # CURVE, BONE, TIMELINE or POSE
+    bone_rows: bool = True        # timeline: a bone's curves share their frames
+    handles: str = "FITTED"       # FITTED or AUTO
     deep_prune: bool = True
     fps: float = 30.0
 
@@ -96,7 +99,9 @@ class Settings:
             contact_tightness=props.contact_tightness,
             target_keys=props.target_keys if props.use_key_budget else 0,
             remove_static=props.remove_static,
-            shared_keys=props.key_layout == "BONE",
+            layout=props.key_layout,
+            bone_rows=props.bone_rows,
+            handles=props.handle_mode,
             deep_prune=props.deep_prune,
             fps=scene.render.fps / (scene.render.fps_base or 1.0),
         )
@@ -114,6 +119,9 @@ class Stats:
     planted: int = 0          # skin points that touch the floor at some point
     locked: int = 0           # ...and got snapped onto a clean line
     removed: int = 0          # static curves sitting at rest, deleted
+    frames_before: int = 0    # frames with a key on them (the dope sheet summary row)
+    frames_after: int = 0
+    auto_keys: int = 0        # keys on blender's auto clamped handles
     cutoffs: list = field(default_factory=list)   # what auto smoothing picked
     budget_scale: float = 0.0  # how much looser than the preset the key budget had to go
     skipped: dict = field(default_factory=dict)
@@ -131,6 +139,10 @@ class Stats:
             msg = (f"{'Would go' if analyze else 'Keys'} "
                    f"{self.keys_before:,} -> {self.keys_after:,} "
                    f"({saved:.1%} fewer) on {self.curves} curves")
+            if self.frames_after:
+                msg += f", timeline {self.frames_before:,} -> {self.frames_after:,} frames"
+            if self.auto_keys:
+                msg += f", {self.auto_keys:,} on auto handles"
             if self.removed:
                 msg += f", {self.removed} static curves removed"
             if self.budget_scale:
@@ -251,30 +263,33 @@ def _sample_grid(curves):
     return x, 1.0 / step
 
 
-def _write(fc, kx, kv, km):
+def _write(fc, keys):
     kp = fc.keyframe_points
     kp.clear()
+    kx, kv, km = keys.x, keys.v, keys.m
     k = len(kx)
     kp.add(k)
 
-    if k > 1:
-        gaps = np.diff(kx)
-        reach_l = np.concatenate([[gaps[0]], gaps]) / 3.0
-        reach_r = np.concatenate([gaps, [gaps[-1]]]) / 3.0
-    else:
-        reach_l = reach_r = np.ones(1)
-
-    # handles sit a third of the way to the next key, with the same slope on
+    # fitted keys: handles a third of the way to the next key, same slope on
     # both sides. that's exactly the curve core.py fitted, and since they're
-    # aligned it still edits nicely by hand afterwards
+    # aligned it still edits nicely by hand afterwards. auto keys get auto
+    # clamped and blender redoes their handles in fc.update(). we still write
+    # where they'll end up (core.blender_handles), it's the same numbers
+    auto = keys.auto if (keys.auto is not None and k > 1 and keys.auto.any()) else None
+    hlx, hly, hrx, hry = core.blender_handles(kx, kv, km, auto, keys.flat)
+    kind = np.full(k, _HANDLE_ALIGNED, dtype=np.int32)
+    if auto is not None:
+        kind[auto] = _HANDLE_AUTO_CLAMPED
     kp.foreach_set("co", np.column_stack([kx, kv]).ravel())
-    kp.foreach_set("handle_left",
-                   np.column_stack([kx - reach_l, kv - km * reach_l]).ravel())
-    kp.foreach_set("handle_right",
-                   np.column_stack([kx + reach_r, kv + km * reach_r]).ravel())
+    kp.foreach_set("handle_left", np.column_stack([hlx, hly]).ravel())
+    kp.foreach_set("handle_right", np.column_stack([hrx, hry]).ravel())
     kp.foreach_set("interpolation", np.full(k, _INTERP_BEZIER, dtype=np.int32))
-    kp.foreach_set("handle_left_type", np.full(k, _HANDLE_ALIGNED, dtype=np.int32))
-    kp.foreach_set("handle_right_type", np.full(k, _HANDLE_ALIGNED, dtype=np.int32))
+    kp.foreach_set("handle_left_type", kind)
+    kp.foreach_set("handle_right_type", kind)
+    if auto is not None:
+        # what core.AutoCurve copies. has to come after the array writes,
+        # setting it kicks off an update that trips up foreach_set
+        fc.auto_smoothing = "NONE"
     fc.update()
 
 
@@ -552,10 +567,18 @@ def _solve_rig(obj, rig, chans, frozen, x, rate, s, obj_scale, stats, progress):
         # already covers the real poses
         sc.append(posesolve.Channel(rig.index[c.bone], slot, c.index, c.lo, c.hi,
                                     c.target, cap, user=c, movable=movable,
-                                    extremes=s.keep_extremes and slot == "loc"))
+                                    extremes=s.keep_extremes and slot == "loc",
+                                    flat=c.fc.extrapolation == "CONSTANT"))
 
-    solver = posesolve.Solver(rig, x, base, sc, progress=progress,
-                              shared=s.shared_keys, prune=s.deep_prune)
+    handles = s.handles
+    if s.layout == "POSE" and handles == "AUTO":
+        # dropping a pose moves the tangents of every curve around it at once.
+        # the solve crawls and the repair can't keep up, so poses get fitted
+        handles = "FITTED"
+        stats.problems.append(f"{obj.name}: Per Pose can't do Blender Auto handles, "
+                              f"so it got Fitted ones")
+    solver = posesolve.Solver(rig, x, base, sc, progress=progress, layout=s.layout,
+                              handles=handles, prune=s.deep_prune, bone_rows=s.bone_rows)
 
     # where the skin should be. we go into world space to find the floor and
     # the planted feet, then come back out
@@ -570,22 +593,45 @@ def _solve_rig(obj, rig, chans, frozen, x, rate, s, obj_scale, stats, progress):
         if s.lock_contacts and lockable.any():
             world, weight = contacts.lock(world, lockable)
             goal = (world - M[:3, 3]) @ np.linalg.inv(M[:3, :3]).T
-            raw_T = rig.pose(*_pose_inputs(obj, rig, n, driving, frozen, x,
-                                           lambda c: _padded(c, n, c.raw))).points
-            target = solver.lock_contacts(goal, weight, protect.any(axis=1), raw_T)
+            target = solver.lock_contacts(goal, weight, protect.any(axis=1))
             stats.locked += int(lockable.any(axis=1).sum())
     solver.set_goal(target, allowed)
 
     stats.pose_ratio = max(stats.pose_ratio, solver.run())
     for ch in sc:
         ch.user.keys = ch.keys
-    return set(id(c) for c in driving)
+    frames = np.zeros(n, dtype=bool)
+    frames[solver.timeline] = True
+    return set(id(c) for c in driving), frames
 
 
-def _reduce_alone(c, x, s, obj_scale, stats):
+def _shared_frames(chans, x, s, obj_scale):
+    # timeline layout without a rig to solve: pick one set of frames for
+    # everything (shared reduce, so every curve fits on them), then each curve
+    # only keys the ones it needs
+    frames = np.zeros(len(x), dtype=bool)
+    spans = {}
+    for c in chans:
+        spans.setdefault((c.lo, c.hi), []).append(c)
+    for (lo, hi), cs in spans.items():
+        tol = np.array([[tolerance_for(c.kind, s, obj_scale)] for c in cs])
+        ks, _ = core.reduce_shared(x[lo:hi], np.array([c.target for c in cs]), tol)
+        frames[ks[0].idx + lo] = True
+    return frames
+
+
+def _reduce_alone(c, x, s, obj_scale, stats, frames=None):
     tol = tolerance_for(c.kind, s, obj_scale)
-    c.keys, worst = core.reduce_keys(x[c.lo:c.hi], c.target, tol,
-                                     keep_extremes=s.keep_extremes)
+    xs = x[c.lo:c.hi]
+    allowed = None if frames is None else frames[c.lo:c.hi]
+    flat = c.fc.extrapolation == "CONSTANT"
+    if s.handles == "AUTO":
+        c.keys, worst = core.reduce_auto(xs, c.target, tol, keep_extremes=s.keep_extremes,
+                                         allowed=allowed, flat=flat)
+    else:
+        c.keys, worst = core.reduce_keys(xs, c.target, tol, keep_extremes=s.keep_extremes,
+                                         allowed=allowed)
+    c.keys.flat = flat
     stats.worst_ratio = max(stats.worst_ratio, worst)
 
 
@@ -682,8 +728,13 @@ def _clean_to_budget(obj, s, stats, write, progress):
     c = count(q)
     for _ in range(7):
         fits = [t for t, k in tries.items() if k <= target]
-        if fits and tries[min(fits)] >= 0.93 * target:
-            break                    # close enough under the line
+        # close enough under the line. after a few tries, closer than 15% is
+        # fine: on the timeline layouts the count is noisy (a looser scale can
+        # land a few % higher), so the search hops around the line instead of
+        # closing in, and every hop is a full clean
+        close = 0.93 if len(tries) < 4 else 0.85
+        if fits and tries[min(fits)] >= close * target:
+            break
         if not fits and q >= q_max:
             break                    # as loose as we're willing to go
         step = (c / aim) ** (1.0 / slope)
@@ -813,23 +864,38 @@ def _clean_once(obj, s, stats, write=True, progress=None):
     for members in by_prop.values():
         _finish(members, s, rate, stats, limit)
 
-    solved = set()
+    solved, frames = set(), None
     if rig is not None and s.check_pose:
-        solved = _solve_rig(obj, rig, chans, frozen, x, rate, s, scale, stats,
-                            lambda a, b: tick(a, b, 0.2, 0.75))
-    for c in chans:
-        if id(c) not in solved:
-            _reduce_alone(c, x, s, scale, stats)
+        solved, frames = _solve_rig(obj, rig, chans, frozen, x, rate, s, scale, stats,
+                                    lambda a, b: tick(a, b, 0.2, 0.75))
+    elif s.layout == "POSE":
+        # a pose only means something with the whole body solved together
+        stats.problems.append(f"{obj.name}: Per Pose needs a rig with Check Pose on, "
+                              f"so it got Per Curve keys")
+    rest = [c for c in chans if id(c) not in solved]
+    if s.layout != "TIMELINE":
+        frames = None
+    elif rest and frames is None:
+        frames = _shared_frames(rest, x, s, scale)
+    for c in rest:
+        _reduce_alone(c, x, s, scale, stats, frames)
 
     drop = _static_at_rest(chans) if s.remove_static else set()
+    before, after = set(), set()
     for c in chans:
         stats.curves += 1
         stats.keys_before += c.keys_before
+        before.update(np.round(_key_times(c.fc), 3).tolist())
         if c.fc.data_path in drop:
             stats.removed += 1
             if write:
                 bag.fcurves.remove(c.fc)
             continue
         stats.keys_after += len(c.keys)
+        after.update(np.round(c.keys.x, 3).tolist())
+        if c.keys.auto is not None and len(c.keys) > 1:
+            stats.auto_keys += int(c.keys.auto.sum())
         if write:
-            _write(c.fc, c.keys.x, c.keys.v, c.keys.m)
+            _write(c.fc, c.keys)
+    stats.frames_before += len(before)
+    stats.frames_after += len(after)

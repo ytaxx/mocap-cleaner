@@ -24,7 +24,7 @@
 bl_info = {
     "name": "Mocap Cleaner",
     "author": "ytax",
-    "version": (3, 1, 0),
+    "version": (3, 2, 0),
     "blender": (4, 4, 0),
     "location": "3D View / Graph Editor > Sidebar > Mocap Cleaner",
     "description": "Despike, smooth and key-reduce mocap for game export",
